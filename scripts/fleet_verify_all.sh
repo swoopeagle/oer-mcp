@@ -3,15 +3,15 @@
 # across all three content DBs (core / ncsa / state).
 #
 # Runs FROM the dev MacBook against the LOCAL data/oer_*.db files (freshest build);
-# only LLM inference fans out over Tailscale to four Ollama endpoints. WAL +
-# busy_timeout=30000 (set in oer_shared.db.connect) make the four concurrent
+# only LLM inference fans out over Tailscale to the fleet's Ollama endpoints. WAL +
+# busy_timeout=30000 (set in oer_shared.db.connect) make the concurrent
 # writers safe. verify is non-destructive: a YES promotes the row to
 # alignment_source='llm_verified' (score 0.90); a NO just clears its
 # flagged_for_review bit (row stays 'embedding' at its original low score);
 # an empty/unclear answer leaves it flagged for a stronger endpoint's pass.
 #
 # Two passes per DB:
-#   1. parallel — 4 endpoints, shard i/4 each, best model per host
+#   1. parallel — one shard per endpoint in WORKERS, best model per host
 #   2. mop-up   — the strongest endpoint (Studio) sweeps every row the weak
 #                 endpoints skipped, looping until the flagged count stops falling
 set -uo pipefail
@@ -21,10 +21,10 @@ SG="${SG_DB:-$HOME/.standardgraph/common_core.db}"
 DBS=("data/oer_core.db" "data/oer_ncsa.db" "data/oer_state.db")
 
 # endpoint|model  — index 0 is the strongest (used for the mop-up sweep)
+# Post-consolidation fleet: mini4 was sold 2026-08-12 and mini2 is pending sale,
+# so both are gone from the roster. The shard count M follows this array.
 WORKERS=(
   "http://100.77.63.73:11434|gemma4:31b-it-q8_0"   # Mac Studio 64GB
-  "http://100.101.100.96:11434|gemma4:26b"         # Mac mini 2 24GB
-  "http://100.106.61.114:11434|gemma4:12b"         # Mac mini 4
   "http://100.70.170.62:11434|qwen2.5:14b"         # Windows iwpc
 )
 M=${#WORKERS[@]}
