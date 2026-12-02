@@ -96,6 +96,66 @@ def get_chunk(
     return {"chunk_id": chunk_id, "result": "not_found"}
 
 
+# CCSS IDs come with the cluster letter ('6.RP.A.3', the official form) or
+# without it ('6.RP.3'); StandardGraph, and so our alignments, store a mix.
+_CLUSTER_LETTER = re.compile(r"\.[A-Z](?=\.\d)")
+_ORDINAL = re.compile(r"(\.\d+(?:\.?[a-z])?)$")
+
+
+def _sg_conn(sg_db_path):
+    """Read-only StandardGraph connection, or None when the DB is absent."""
+    from pathlib import Path
+
+    if not sg_db_path or not Path(sg_db_path).exists():
+        return None
+    sg = sqlite3.connect(f"file:{sg_db_path}?mode=ro", uri=True)
+    sg.row_factory = sqlite3.Row
+    return sg
+
+
+def _candidates(standard_id: str) -> tuple[str, str, str]:
+    """(as given, without cluster letter, LIKE pattern with any one cluster letter)."""
+    stripped = _CLUSTER_LETTER.sub("", standard_id)
+    return standard_id, stripped, _ORDINAL.sub(r"._\1", stripped)
+
+
+def stored_id(conn, standard_id: str, sg_db_path=None) -> str:
+    """StandardGraph's spelling of standard_id. Input unchanged when StandardGraph
+    is absent or has no match (alignment lookups match every spelling anyway)."""
+    where = "{} IN (?, ?) OR {} LIKE ?"
+    sg = _sg_conn(sg_db_path)
+    if sg is not None:
+        row = sg.execute(
+            f"SELECT id FROM standards WHERE {where.format('id', 'id')} ORDER BY id = ? DESC LIMIT 1",
+            (*_candidates(standard_id), standard_id),
+        ).fetchone()
+        sg.close()
+        if row:
+            return row[0]
+    return standard_id
+
+
+def id_spellings(conn, standard_id: str) -> list[str]:
+    """standard_id plus every other spelling of it present in the alignments.
+    Publisher-tagged rows often use a different spelling than StandardGraph."""
+    found = [standard_id]
+    for s in attached_schemas(conn):
+        for (sid,) in conn.execute(
+            f"SELECT DISTINCT standard_id FROM {s}.standard_alignments "
+            "WHERE standard_id IN (?, ?) OR standard_id LIKE ?",
+            _candidates(standard_id),
+        ):
+            if sid not in found:
+                found.append(sid)
+    return found
+
+
+def _id_in(conn, standard_id: str) -> tuple[str, list[str]]:
+    """SQL + params matching a.standard_id against every spelling of the ID."""
+    ids = id_spellings(conn, standard_id)
+    return f"a.standard_id IN ({','.join('?' * len(ids))})", ids
+
+
 def _keyword_hits(conn, schema, match, filters, params) -> list[tuple[float, str]]:
     """(bm25, chunk ID) from FTS5, honoring filters. Best (lowest) first."""
     where = " AND ".join(["c.stale = 0", *filters])
@@ -185,11 +245,12 @@ def search_content(
     if content_type:
         filters.append("c.content_type = ?"); params.append(content_type)
     if standard_id:
+        id_sql, ids = _id_in(conn, standard_id)
         filters.append(
             "EXISTS (SELECT 1 FROM standard_alignments a "
-            "WHERE a.chunk_id = c.id AND a.standard_id = ? AND a.stale = 0)"
+            f"WHERE a.chunk_id = c.id AND {id_sql} AND a.stale = 0)"
         )
-        params.append(standard_id)
+        params.extend(ids)
 
     qvec = None
     if embed_query is not None:
@@ -271,20 +332,25 @@ def fetch_for_standard(
     dok_level: int | None = None,
     limit: int = 3,
     include_content: bool = True,
+    sg_db_path=None,
 ) -> dict:
     """Return OER chunks aligned to a StandardGraph standard ID, ranked by the
     confidence hierarchy then alignment score, spanning attached databases.
 
     Always returns a dict with 'standard_id', 'count', and 'results' keys.
     When no content is found, 'count' is 0, 'results' is [], and 'reason' /
-    'available_sources' are included to explain the gap.
+    'available_sources' are included to explain the gap. If StandardGraph is
+    available and has no such standard or cluster, 'result' is 'unknown_standard'
+    so a typo is not mistaken for a content gap.
     """
+    standard_id = stored_id(conn, standard_id, sg_db_path)
+    id_sql, ids = _id_in(conn, standard_id)
     rows: list[tuple] = []
     for schema in attached_schemas(conn):
-        # Match exact standard OR content tagged at a parent cluster level
-        clauses = ["(a.standard_id = ? OR ? LIKE a.standard_id || '.%')",
+        # Match the standard (any spelling) OR content tagged at a parent cluster level
+        clauses = [f"({id_sql} OR ? LIKE a.standard_id || '.%')",
                    "a.stale = 0", "c.stale = 0"]
-        params: list = [standard_id, standard_id]
+        params: list = [*ids, standard_id]
         if source:
             clauses.append("c.source_id = ?")
             params.append(source)
@@ -309,13 +375,24 @@ def fetch_for_standard(
 
     if not rows:
         sources = [s.id for s in list_sources(conn).sources]
-        return {
+        out = {
             "standard_id": standard_id,
             "count": 0,
             "results": [],
             "reason": "No OER content aligned to this standard yet.",
             "available_sources": sources,
         }
+        sg = _sg_conn(sg_db_path)
+        if sg is not None:
+            known = sg.execute(
+                "SELECT 1 FROM standards WHERE id = ? OR id LIKE ? LIMIT 1",
+                (standard_id, standard_id.rstrip(".") + ".%"),
+            ).fetchone()
+            sg.close()
+            if not known:
+                out["result"] = "unknown_standard"
+                out["reason"] = "No standard or cluster with this ID in StandardGraph. Check the ID."
+        return out
 
     # Content usefulness leads, then alignment confidence, then score: surfaces
     # worked examples over publisher-tagged facilitation prose (see _CONTENT_RANK).
@@ -380,9 +457,10 @@ def _cluster_standards(sg_conn, standard_id: str, system: str = "ccss") -> list[
 def _best_alignment(conn, standard_id, source):
     """Best (score, source, chunk_id) for a standard across attached DBs."""
     best = None
+    id_sql, ids = _id_in(conn, standard_id)
     for schema in attached_schemas(conn):
-        clause = "a.standard_id = ? AND a.stale = 0 AND c.stale = 0"
-        params = [standard_id]
+        clause = f"{id_sql} AND a.stale = 0 AND c.stale = 0"
+        params = list(ids)
         if source:
             clause += " AND c.source_id = ?"
             params.append(source)
@@ -416,6 +494,7 @@ def check_coverage(
 
     from oer_shared.coverage import coverage_band
 
+    standard_id = stored_id(conn, standard_id, sg_db_path)
     standards: list[tuple[str, str | None]]
     gap_detection = "full"
     if sg_db_path and Path(sg_db_path).exists():
@@ -523,6 +602,7 @@ def map_to_assessments(
     # Collect assessment items aligned to this standard, grouped by exam_series.
     items_by_exam: dict[str, list[dict]] = {}
     items_available = False
+    id_sql, ids = _id_in(conn, standard_id)
     for schema in attached_schemas(conn):
         if not _has_assessment_columns(conn, schema):
             continue  # DB predates assessment columns — no items to serve here.
@@ -536,10 +616,10 @@ def map_to_assessments(
                        {_SOURCE_RANK} AS rank
                 FROM {schema}.standard_alignments a
                 JOIN {schema}.chunks c ON c.id = a.chunk_id
-                WHERE a.standard_id = ? AND a.stale = 0 AND c.stale = 0
+                WHERE {id_sql} AND a.stale = 0 AND c.stale = 0
                   AND c.content_type = 'assessment' AND c.exam_series IS NOT NULL
                 ORDER BY rank DESC, a.alignment_score DESC""",
-            (standard_id,),
+            ids,
         ).fetchall()
         for r in rows:
             series = r["exam_series"]
@@ -601,6 +681,7 @@ def get_learning_path(
 
     from oer_shared.coverage import coverage_band
 
+    standard_id = stored_id(conn, standard_id, sg_db_path)
     # ── Step 1: resolve prerequisites from StandardGraph ────────────────────
     sg_available = False
     path_standards: dict[str, tuple[str | None, int]] = {}  # id → (text, distance)
@@ -665,8 +746,9 @@ def get_learning_path(
         # Collect ranked content from all schemas.
         all_rows: list = []
         for schema in attached_schemas(conn):
-            clauses = ["a.standard_id = ?", "a.stale = 0", "c.stale = 0"]
-            params: list = [sid]
+            id_sql, ids = _id_in(conn, sid)
+            clauses = [id_sql, "a.stale = 0", "c.stale = 0"]
+            params: list = list(ids)
             q = f"""
                 SELECT c.id, c.source_id, c.title, c.content_type, c.grade_band,
                        c.content, c.source_url, c.attribution,

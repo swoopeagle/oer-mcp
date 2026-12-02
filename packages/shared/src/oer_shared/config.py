@@ -20,8 +20,9 @@ AP_DB_PATH = Path(os.environ.get("OER_AP_DB_PATH", str(DATA_DIR / "oer_ap.db")))
 # copyright with educational-reproduction permission, not CC). Partitioned like AP.
 STATE_DB_PATH = Path(os.environ.get("OER_STATE_DB_PATH", str(DATA_DIR / "oer_state.db")))
 
-# Build-time only (ingestion Stages 4–6); never required at query time.
-OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://169.254.1.1:11434")
+# Ingestion Stages 4–6 and runtime query embedding. Fleet jobs that want the
+# Studio set OLLAMA_BASE_URL explicitly (the scripts/ wrappers already do).
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
 # "generate" (default) or "chat" — some hosts/models only answer via /api/chat.
 OLLAMA_API = os.environ.get("OER_OLLAMA_API", "generate")
 EMBED_MODEL = os.environ.get("OER_EMBED_MODEL", "nomic-embed-text")

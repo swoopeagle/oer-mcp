@@ -98,3 +98,48 @@ def test_filters_and_include_content(conn):
     )
     assert all(r["content"] is None for r in light["results"])
     assert all(r["attribution"] for r in light["results"])  # attribution always present (D4)
+
+
+def test_either_ccss_id_spelling_finds_the_stored_one(conn, tmp_path):
+    import sqlite3
+
+    _chunk(conn, "c1"); _align(conn, "c1", 0.9, "embedding")  # stored WITH letter: 6.RP.A.3
+    conn.commit()
+    assert queries.fetch_for_standard(conn, "CCSS.MATH.6.RP.3")["count"] == 1
+
+    conn.execute("UPDATE standard_alignments SET standard_id = 'CCSS.MATH.6.RP.3'")
+    conn.commit()  # stored WITHOUT letter
+    assert queries.fetch_for_standard(conn, "CCSS.MATH.6.RP.A.3")["count"] == 1
+    # both spellings stored for one standard (publisher rows vs embedding rows): get both
+    _chunk(conn, "c2"); _align(conn, "c2", 0.8, "publisher_guide")
+    conn.commit()
+    assert queries.fetch_for_standard(conn, "CCSS.MATH.6.RP.3")["count"] == 2
+
+    # a typo is 'unknown_standard', a real standard with no content is not
+    sg_path = tmp_path / "sg.db"
+    sg = sqlite3.connect(sg_path)
+    sg.execute("CREATE TABLE standards (id TEXT PRIMARY KEY)")
+    sg.execute("INSERT INTO standards VALUES ('CCSS.MATH.7.NS.1')")
+    sg.commit(); sg.close()
+    typo = queries.fetch_for_standard(conn, "CCSS.MATH.9.ZZ.1", sg_db_path=sg_path)
+    assert typo["result"] == "unknown_standard" and typo["count"] == 0
+    gap = queries.fetch_for_standard(conn, "CCSS.MATH.7.NS.A.1", sg_db_path=sg_path)
+    assert "result" not in gap and gap["standard_id"] == "CCSS.MATH.7.NS.1"
+
+
+def test_failed_embedder_is_not_retried_for_a_while(monkeypatch):
+    import httpx
+    from oer_server import embedding
+
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(embedding.httpx, "post", boom)
+    monkeypatch.setattr(embedding, "_down_until", 0.0)
+    for _ in range(3):
+        with pytest.raises(Exception):
+            embedding.embed_query("x")
+    assert len(calls) == 1

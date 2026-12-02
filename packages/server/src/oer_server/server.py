@@ -81,6 +81,7 @@ def fetch_for_standard(
         return queries.fetch_for_standard(
             get_conn(), standard_id, source=source, content_type=content_type,
             dok_level=dok_level, limit=limit, include_content=include_content,
+            sg_db_path=config.STANDARDGRAPH_DB_PATH,
         )
     except Exception as exc:
         return _error(exc)
