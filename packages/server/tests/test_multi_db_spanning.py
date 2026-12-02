@@ -232,3 +232,21 @@ def test_deduplication_across_databases(multi_db):
     shared_count = sum(1 for r in out["results"] if r["chunk_id"] == "shared")
     # Should appear only once (not duplicated)
     assert shared_count <= 1
+
+
+def test_search_ranks_across_databases_not_by_db_order(multi_db):
+    """A strong ncsa hit must outrank a weak core hit (was: all core first)."""
+    import numpy as np
+    from oer_server import embed_cache
+
+    core, path = multi_db
+    core.execute(f"ATTACH DATABASE '{path}/ncsa.db' AS ncsa")
+    embed_cache.clear()
+    for schema, cid, vec in (("main", "os1", [0.0, 1.0]), ("ncsa", "khan1", [1.0, 0.0])):
+        core.execute(
+            f"INSERT INTO {schema}.chunk_embeddings (chunk_id, model, vector, dimensions) VALUES (?, 't', ?, 2)",
+            (cid, np.array(vec, dtype=np.float32).tobytes()),
+        )
+    out = queries.search_content(core, "content", embed_query=lambda q: np.array([1.0, 0.0]))
+    embed_cache.clear()
+    assert [r["chunk_id"] for r in out["results"]][0] == "khan1"

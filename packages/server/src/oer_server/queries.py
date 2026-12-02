@@ -96,11 +96,11 @@ def get_chunk(
     return {"chunk_id": chunk_id, "result": "not_found"}
 
 
-def _keyword_hits(conn, schema, match, filters, params) -> list[str]:
-    """Chunk IDs from FTS5, BM25-ranked, honoring filters. Best first."""
+def _keyword_hits(conn, schema, match, filters, params) -> list[tuple[float, str]]:
+    """(bm25, chunk ID) from FTS5, honoring filters. Best (lowest) first."""
     where = " AND ".join(["c.stale = 0", *filters])
     rows = conn.execute(
-        f"""SELECT c.id
+        f"""SELECT c.id, bm25(f.chunks_fts) AS score
             FROM {schema}.chunks_fts f
             JOIN {schema}.chunks c ON c.rowid = f.rowid
             WHERE f.chunks_fts MATCH ? AND {where}
@@ -108,11 +108,11 @@ def _keyword_hits(conn, schema, match, filters, params) -> list[str]:
             LIMIT 50""",
         (match, *params),
     ).fetchall()
-    return [r["id"] for r in rows]
+    return [(r["score"], r["id"]) for r in rows]
 
 
-def _semantic_hits(conn, schema, qvec, filters, params) -> list[str]:
-    """Chunk IDs by cosine to the query vector, honoring filters. Best first.
+def _semantic_hits(conn, schema, qvec, filters, params) -> list[tuple[float, str]]:
+    """(-cosine, chunk ID) to the query vector, honoring filters. Best (lowest) first.
 
     Uses the in-memory normalized matrix from embed_cache; the per-call SQL
     is a cheap metadata-only filter query (no vector BLOBs read each time).
@@ -146,7 +146,7 @@ def _semantic_hits(conn, schema, qvec, filters, params) -> list[str]:
     qv = qvec / (np.linalg.norm(qvec) + 1e-9)
     sims = restricted_mat @ qv
     order = np.argsort(-sims)[:50]
-    return [restricted_ids[i] for i in order]
+    return [(-float(sims[i]), restricted_ids[i]) for i in order]
 
 
 def _rrf(rankings: list[list[str]], k: int = 60) -> list[str]:
@@ -199,34 +199,32 @@ def search_content(
             qvec = None  # graceful degradation (D13)
     mode = "hybrid" if qvec is not None else "keyword_fallback"
 
-    merged: list[str] = []
-    by_id: dict[str, sqlite3.Row] = {}
+    # Pool each signal across DBs by its raw score, then fuse once. Fusing per DB
+    # and concatenating put every core hit above every ncsa/ap/state hit.
+    # ponytail: bm25 is per-FTS-table (IDF differs by DB); cosine is comparable.
+    # Normalise bm25 per DB if keyword-only results skew toward one DB.
+    kw: list[tuple[float, str]] = []
+    sem: list[tuple[float, str]] = []
+    schema_of: dict[str, str] = {}
     for schema in attached_schemas(conn):
         # standard_alignments lives in each schema; qualify the EXISTS subquery
         sfilters = [
             f.replace("standard_alignments", f"{schema}.standard_alignments")
             for f in filters
         ]
-        rankings = [_keyword_hits(conn, schema, match, sfilters, params)]
-        if qvec is not None:
-            rankings.append(_semantic_hits(conn, schema, qvec, sfilters, params))
-        ids = _rrf(rankings)
-        for cid in ids:
-            row = conn.execute(
-                f"SELECT * FROM {schema}.chunks WHERE id = ?", (cid,)
-            ).fetchone()
-            by_id[cid] = row
-        merged.extend(ids)
+        k_hits = _keyword_hits(conn, schema, match, sfilters, params)
+        s_hits = _semantic_hits(conn, schema, qvec, sfilters, params) if qvec is not None else []
+        # same chunk ID in two DBs: first DB wins, counted once per signal
+        kw += [h for h in k_hits if schema_of.setdefault(h[1], schema) == schema]
+        sem += [h for h in s_hits if schema_of.setdefault(h[1], schema) == schema]
 
-    # de-dup preserving best fused order, then cap
-    seen, ordered = set(), []
-    for cid in _rrf([merged]) if len(attached_schemas(conn)) > 1 else merged:
-        if cid not in seen:
-            seen.add(cid); ordered.append(cid)
+    ordered = _rrf([[cid for _, cid in sorted(hits)] for hits in (kw, sem) if hits])
 
     results = []
     for cid in ordered[:limit]:
-        row = by_id[cid]
+        row = conn.execute(
+            f"SELECT * FROM {schema_of[cid]}.chunks WHERE id = ?", (cid,)
+        ).fetchone()
         results.append(
             ChunkResult(
                 chunk_id=row["id"], source=row["source_id"], title=row["title"],
